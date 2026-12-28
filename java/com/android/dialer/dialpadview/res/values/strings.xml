@@ -104,4 +104,10 @@
   <!-- Dialog message which is shown when the user tries to make a phone call
        to prohibited phone numbers [CHAR LIMIT=NONE] -->
   <string name="dialog_phone_call_prohibited_message" msgid="4313552620858880999">Can\'t call this number</string>
+
+  <!-- Fallback label for a SIM slot in dual-SIM dialpad buttons -->
+  <string name="dialpad_sim_slot_fallback">SIM <xliff:g id="slot">%1$d</xliff:g></string>
+
+  <!-- Content description for a dual-SIM dialpad call button -->
+  <string name="description_dial_sim_button">Call with SIM <xliff:g id="slot">%1$d</xliff:g>, <xliff:g id="label">%2$s</xliff:g></string>
 </resources>

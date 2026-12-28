@@ -54,6 +54,9 @@ import android.telecom.TelecomManager;
 import android.telephony.PhoneNumberFormattingTextWatcher;
 import android.telephony.PhoneNumberUtils;
 import android.telephony.ServiceState;
+import android.telephony.SubscriptionInfo;
+import android.telephony.SubscriptionManager;
+import android.telephony.TelephonyCallback;
 import android.telephony.TelephonyManager;
 import android.text.Editable;
 import android.text.Selection;
@@ -65,6 +68,7 @@ import android.view.KeyEvent;
 import android.view.LayoutInflater;
 import android.view.Menu;
 import android.view.MenuItem;
+import android.view.MotionEvent;
 import android.view.SubMenu;
 import android.view.View;
 import android.view.ViewGroup;
@@ -105,8 +109,15 @@ import com.android.dialer.util.ViewUtil;
 import com.android.dialer.widget.FloatingActionButtonController;
 import com.google.common.base.Ascii;
 import com.google.common.base.Optional;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -180,6 +191,39 @@ public class DialpadFragment extends Fragment
   private ToneGenerator toneGenerator;
   private FloatingActionButtonController floatingActionButtonController;
   private FloatingActionButton floatingActionButton;
+  private View dualSimDialContainer;
+  private View sim1CallButton;
+  private View sim2CallButton;
+  private TextView sim1SlotBadge;
+  private TextView sim2SlotBadge;
+  private TextView sim1LabelView;
+  private TextView sim2LabelView;
+  private PhoneAccountHandle sim1AccountHandle;
+  private PhoneAccountHandle sim2AccountHandle;
+  private PhoneAccountHandle singleInServiceAccountHandle;
+  private boolean dualSimButtonsActive;
+  private boolean dialpadStarted;
+  private boolean wasEmergencyDigits;
+  private SubscriptionManager subscriptionManager;
+  private SubscriptionManager.OnSubscriptionsChangedListener subscriptionsChangedListener;
+  private BroadcastReceiver phoneAccountReceiver;
+  private static final long[] ACCOUNT_RECONCILE_DELAYS_MS = {600L, 1500L, 3000L};
+  private static final int TOUCH_GEN_NONE = -1;
+  private static final int TOUCH_GEN_INVALIDATED = -2;
+  private Runnable pendingAccountReconcileRunnable;
+  private int accountReconcileAttempt;
+  private int dialAccountGeneration;
+  private int sim1TouchGeneration = TOUCH_GEN_NONE;
+  private PhoneAccountHandle sim1TouchHandle;
+  private int sim2TouchGeneration = TOUCH_GEN_NONE;
+  private PhoneAccountHandle sim2TouchHandle;
+  private int fabTouchGeneration = TOUCH_GEN_NONE;
+  private PhoneAccountHandle fabTouchHandle;
+  private final Map<Integer, TelephonyCallback> serviceStateCallbacks = new HashMap<>();
+  private final Map<Integer, Boolean> subInServiceMap = new HashMap<>();
+  private final Map<Integer, Integer> knownSlotBySubId = new HashMap<>();
+  private final Set<Integer> failedCallbackSubIds = new HashSet<>();
+  private final Set<PhoneAccountHandle> eligibleCallAccountHandles = new HashSet<>();
   private ListView dialpadChooser;
   private DialpadChooserAdapter dialpadChooserAdapter;
   /** Regular expression prohibiting manual phone call. Can be empty, which means "no rule". */
@@ -353,6 +397,13 @@ public class DialpadFragment extends Fragment
     }
 
     updateDeleteButtonEnabledState();
+    boolean isEmergency = isCurrentDigitsEmergency();
+    if (isEmergency != wasEmergencyDigits) {
+      wasEmergencyDigits = isEmergency;
+      if (dialpadStarted) {
+        refreshDualSimCallButtons();
+      }
+    }
   }
 
   @Override
@@ -458,6 +509,54 @@ public class DialpadFragment extends Fragment
     floatingActionButton.setOnClickListener(this);
     floatingActionButtonController =
         new FloatingActionButtonController(getActivity(), floatingActionButton);
+    dualSimDialContainer = fragmentView.findViewById(R.id.dialpad_dual_sim_container);
+    sim1CallButton = fragmentView.findViewById(R.id.dialpad_sim1_call_button);
+    sim2CallButton = fragmentView.findViewById(R.id.dialpad_sim2_call_button);
+    sim1SlotBadge = fragmentView.findViewById(R.id.dialpad_sim1_slot);
+    sim2SlotBadge = fragmentView.findViewById(R.id.dialpad_sim2_slot);
+    sim1LabelView = fragmentView.findViewById(R.id.dialpad_sim1_label);
+    sim2LabelView = fragmentView.findViewById(R.id.dialpad_sim2_label);
+    if (floatingActionButton != null) {
+      floatingActionButton.setOnTouchListener(
+          (v, event) -> {
+            if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+              fabTouchGeneration = dialAccountGeneration;
+              fabTouchHandle = singleInServiceAccountHandle;
+            } else if (event.getActionMasked() == MotionEvent.ACTION_CANCEL) {
+              fabTouchGeneration = -1;
+              fabTouchHandle = null;
+            }
+            return false;
+          });
+    }
+    if (sim1CallButton != null) {
+      sim1CallButton.setOnClickListener(this);
+      sim1CallButton.setOnTouchListener(
+          (v, event) -> {
+            if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+              sim1TouchGeneration = dialAccountGeneration;
+              sim1TouchHandle = sim1AccountHandle;
+            } else if (event.getActionMasked() == MotionEvent.ACTION_CANCEL) {
+              sim1TouchGeneration = -1;
+              sim1TouchHandle = null;
+            }
+            return false;
+          });
+    }
+    if (sim2CallButton != null) {
+      sim2CallButton.setOnClickListener(this);
+      sim2CallButton.setOnTouchListener(
+          (v, event) -> {
+            if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+              sim2TouchGeneration = dialAccountGeneration;
+              sim2TouchHandle = sim2AccountHandle;
+            } else if (event.getActionMasked() == MotionEvent.ACTION_CANCEL) {
+              sim2TouchGeneration = -1;
+              sim2TouchHandle = null;
+            }
+            return false;
+          });
+    }
     Trace.endSection();
     Trace.endSection();
     return fragmentView;
@@ -499,32 +598,35 @@ public class DialpadFragment extends Fragment
     if (showEmergencyCallWarningForTest != null) {
       return showEmergencyCallWarningForTest;
     }
-    if (VERSION.SDK_INT < VERSION_CODES.O) {
+    if (context == null || VERSION.SDK_INT < VERSION_CODES.O) {
       return false;
     }
     if (!PermissionsUtil.hasReadPhoneStatePermissions(context)) {
       return false;
     }
     TelephonyManager telephonyManager = context.getSystemService(TelephonyManager.class);
-    PersistableBundle config = telephonyManager.getCarrierConfig();
-    // A delay of -1 means wifi emergency call is available/the warning is not required.
-    if (config == null || config.getInt(KEY_EMERGENCY_NOTIFICATION_DELAY_INT, -1) == -1) {
+    if (telephonyManager == null) {
       return false;
     }
-
-    // TelephonyManager.getVoiceNetworkType() Doesn't always return NETWORK_TYPE_IWLAN when on wifi.
-    // other wifi calling checks are hidden API. Emergency calling is not available without service
-    // regardless of the wifi state so this check is omitted.
-
-    switch (telephonyManager.getServiceState().getState()) {
-      case ServiceState.STATE_OUT_OF_SERVICE:
-      case ServiceState.STATE_POWER_OFF:
-        return true;
-      case ServiceState.STATE_EMERGENCY_ONLY:
-      case ServiceState.STATE_IN_SERVICE:
+    try {
+      PersistableBundle config = telephonyManager.getCarrierConfig();
+      // A delay of -1 means wifi emergency call is available/the warning is not required.
+      if (config == null || config.getInt(KEY_EMERGENCY_NOTIFICATION_DELAY_INT, -1) == -1) {
         return false;
-      default:
-        throw new AssertionError("unknown state " + telephonyManager.getServiceState().getState());
+      }
+
+      // TelephonyManager.getVoiceNetworkType() Doesn't always return NETWORK_TYPE_IWLAN when on wifi.
+      // other wifi calling checks are hidden API. Emergency calling is not available without service
+      // regardless of the wifi state so this check is omitted.
+      ServiceState state = telephonyManager.getServiceState();
+      if (state == null) {
+        return false;
+      }
+      int voiceState = state.getState();
+      return voiceState == ServiceState.STATE_OUT_OF_SERVICE
+          || voiceState == ServiceState.STATE_POWER_OFF;
+    } catch (SecurityException | IllegalStateException e) {
+      return false;
     }
   }
 
@@ -748,6 +850,13 @@ public class DialpadFragment extends Fragment
     }
     floatingActionButtonController.changeIcon(
         getContext(), iconId, res.getString(R.string.description_dial_button));
+    dialpadStarted = true;
+    wasEmergencyDigits = isCurrentDigitsEmergency();
+    accountReconcileAttempt = 0;
+    failedCallbackSubIds.clear();
+    registerSubscriptionsChangedListener();
+    registerPhoneAccountReceiver();
+    refreshDualSimCallButtons();
 
     // if the mToneGenerator creation fails, just continue without it.  It is
     // a local audio signal, and is not as important as the dtmf tone itself.
@@ -827,6 +936,7 @@ public class DialpadFragment extends Fragment
     overflowMenuButton.setVisibility(isDigitsEmpty() ? View.INVISIBLE : View.VISIBLE);
 
     updateDialpadHint();
+    refreshDualSimCallButtons();
 
     if (firstLaunch) {
       // The onHiddenChanged callback does not get called the first time the fragment is
@@ -859,7 +969,17 @@ public class DialpadFragment extends Fragment
     LogUtil.enterBlock("DialpadFragment.onStop");
     super.onStop();
 
-    floatingActionButtonController.scaleOut();
+    dialpadStarted = false;
+    accountReconcileAttempt = 0;
+    resetDialTouchSnapshots();
+    cancelPendingAccountReconcile();
+    unregisterPhoneAccountReceiver();
+    unregisterSubscriptionsChangedListener();
+    unregisterServiceStateCallbacks();
+    failedCallbackSubIds.clear();
+    knownSlotBySubId.clear();
+    eligibleCallAccountHandles.clear();
+    setDialButtonVisibility(false);
     synchronized (toneGeneratorLock) {
       if (toneGenerator != null) {
         toneGenerator.release();
@@ -950,7 +1070,11 @@ public class DialpadFragment extends Fragment
   public boolean onKey(View view, int keyCode, KeyEvent event) {
     if (view.getId() == R.id.digits) {
       if (keyCode == KeyEvent.KEYCODE_ENTER) {
-        handleDialButtonPressed();
+        if (event != null
+            && event.getAction() == KeyEvent.ACTION_DOWN
+            && event.getRepeatCount() == 0) {
+          handleDialButtonPressed();
+        }
         return true;
       }
     }
@@ -1027,33 +1151,65 @@ public class DialpadFragment extends Fragment
             }
 
             final MenuItem callWithItem = menu.findItem(R.id.call_with);
-            List<PhoneAccount> accounts =
-                CallUtil.getCallCapablePhoneAccounts(getContext(), PhoneAccount.SCHEME_TEL);
-            if (accounts != null && accounts.size() > 1) {
-              final PhoneAccountHandle selected;
-              if (selectedAccount != null) {
-                selected = selectedAccount;
+            Context menuContext = getContext();
+            if (callWithItem != null) {
+              if (menuContext == null || isCurrentDigitsEmergency()) {
+                callWithItem.setVisible(false);
               } else {
-                selected = TelecomUtil.getDefaultOutgoingPhoneAccount(getContext(),
-                    PhoneAccount.SCHEME_TEL);
+                List<PhoneAccount> accounts = getCallCapableTelAccountsSafe(menuContext);
+                List<PhoneAccount> visibleAccounts = new ArrayList<>();
+                boolean hasExtraNonDirectAccounts = false;
+                TelephonyManager tm = menuContext.getSystemService(TelephonyManager.class);
+                SubscriptionManager sm = menuContext.getSystemService(SubscriptionManager.class);
+                if (accounts != null && accounts.size() > 1) {
+                  for (PhoneAccount account : accounts) {
+                    if (account == null || account.getAccountHandle() == null) {
+                      continue;
+                    }
+                    PhoneAccountHandle handle = account.getAccountHandle();
+                    if (!isPhoneAccountEligible(menuContext, account, tm, sm)) {
+                      continue;
+                    }
+                    visibleAccounts.add(account);
+                    if (!handle.equals(sim1AccountHandle) && !handle.equals(sim2AccountHandle)) {
+                      hasExtraNonDirectAccounts = true;
+                    }
+                  }
+                }
+                // Hide redundant "Call with" when dedicated SIM buttons already expose all
+                // eligible accounts, avoiding stale or contradictory selection state.
+                if (visibleAccounts.size() > 1
+                    && (!dualSimButtonsActive || hasExtraNonDirectAccounts)) {
+                  final PhoneAccountHandle selected;
+                  if (selectedAccount != null
+                      && eligibleCallAccountHandles.contains(selectedAccount)) {
+                    selected = selectedAccount;
+                  } else {
+                    selected = getDefaultOutgoingAccountSafe(menuContext);
+                  }
+
+                  SubMenu callWithMenu = callWithItem.getSubMenu();
+                  callWithMenu.clear();
+
+                  for (PhoneAccount account : visibleAccounts) {
+                    final PhoneAccountHandle handle = account.getAccountHandle();
+                    if (dualSimButtonsActive
+                        && (handle.equals(sim1AccountHandle) || handle.equals(sim2AccountHandle))) {
+                      continue;
+                    }
+                    final Intent intent = new Intent()
+                        .putExtra(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE, handle);
+
+                    callWithMenu.add(Menu.FIRST, Menu.NONE, Menu.NONE, account.getLabel())
+                        .setIntent(intent)
+                        .setChecked(handle.equals(selected));
+                  }
+                  callWithMenu.setGroupCheckable(Menu.FIRST, true, true);
+                  callWithItem.setVisible(callWithMenu.hasVisibleItems());
+                } else {
+                  callWithItem.setVisible(false);
+                }
               }
-
-              SubMenu callWithMenu = callWithItem.getSubMenu();
-              callWithMenu.clear();
-
-              for (PhoneAccount account : accounts) {
-                final PhoneAccountHandle handle = account.getAccountHandle();
-                final Intent intent = new Intent()
-                    .putExtra(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE, handle);
-
-                callWithMenu.add(Menu.FIRST, Menu.NONE, Menu.NONE, account.getLabel())
-                    .setIntent(intent)
-                    .setChecked(handle.equals(selected));
-              }
-              callWithMenu.setGroupCheckable(Menu.FIRST, true, true);
-              callWithItem.setVisible(callWithMenu.hasVisibleItems());
-            } else {
-              callWithItem.setVisible(false);
             }
 
             super.show();
@@ -1068,8 +1224,65 @@ public class DialpadFragment extends Fragment
   public void onClick(View view) {
     int resId = view.getId();
     if (resId == R.id.dialpad_floating_action_button) {
+      int touchGen = fabTouchGeneration;
+      PhoneAccountHandle touchHandle = fabTouchHandle;
+      fabTouchGeneration = TOUCH_GEN_NONE;
+      fabTouchHandle = null;
+      if (!dialpadStarted || dualSimButtonsActive || !view.isShown()) {
+        return;
+      }
+      if (touchGen == TOUCH_GEN_INVALIDATED
+          || (touchGen != TOUCH_GEN_NONE
+              && (touchGen != dialAccountGeneration
+                  || !Objects.equals(touchHandle, singleInServiceAccountHandle)))) {
+        return;
+      }
+      if (singleInServiceAccountHandle != null
+          && !eligibleCallAccountHandles.contains(singleInServiceAccountHandle)) {
+        return;
+      }
       view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
       handleDialButtonPressed();
+    } else if (resId == R.id.dialpad_sim1_call_button) {
+      int touchGen = sim1TouchGeneration;
+      PhoneAccountHandle touchHandle = sim1TouchHandle;
+      sim1TouchGeneration = TOUCH_GEN_NONE;
+      sim1TouchHandle = null;
+      if (!dialpadStarted
+          || !dualSimButtonsActive
+          || sim1AccountHandle == null
+          || !view.isShown()
+          || !eligibleCallAccountHandles.contains(sim1AccountHandle)) {
+        return;
+      }
+      if (touchGen == TOUCH_GEN_INVALIDATED
+          || (touchGen != TOUCH_GEN_NONE
+              && (touchGen != dialAccountGeneration
+                  || !Objects.equals(touchHandle, sim1AccountHandle)))) {
+        return;
+      }
+      view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+      handleDialButtonPressed(sim1AccountHandle);
+    } else if (resId == R.id.dialpad_sim2_call_button) {
+      int touchGen = sim2TouchGeneration;
+      PhoneAccountHandle touchHandle = sim2TouchHandle;
+      sim2TouchGeneration = TOUCH_GEN_NONE;
+      sim2TouchHandle = null;
+      if (!dialpadStarted
+          || !dualSimButtonsActive
+          || sim2AccountHandle == null
+          || !view.isShown()
+          || !eligibleCallAccountHandles.contains(sim2AccountHandle)) {
+        return;
+      }
+      if (touchGen == TOUCH_GEN_INVALIDATED
+          || (touchGen != TOUCH_GEN_NONE
+              && (touchGen != dialAccountGeneration
+                  || !Objects.equals(touchHandle, sim2AccountHandle)))) {
+        return;
+      }
+      view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+      handleDialButtonPressed(sim2AccountHandle);
     } else if (resId == R.id.deleteButton) {
       keyPressed(KeyEvent.KEYCODE_DEL);
     } else if (resId == R.id.digits) {
@@ -1195,6 +1408,10 @@ public class DialpadFragment extends Fragment
    * described above).
    */
   private void handleDialButtonPressed() {
+    handleDialButtonPressed(null);
+  }
+
+  private void handleDialButtonPressed(@Nullable PhoneAccountHandle explicitAccount) {
     if (isDigitsEmpty()) { // No number entered.
       // No real call made, so treat it as a click
       PerformanceReport.recordClick(UiAction.Type.PRESS_CALL_BUTTON_WITHOUT_CALLING);
@@ -1221,8 +1438,23 @@ public class DialpadFragment extends Fragment
         // Clear the digits just in case.
         clearDialpad();
       } else {
+        boolean emergency = isEmergencyNumber(number);
+        if (explicitAccount != null && !emergency
+            && !eligibleCallAccountHandles.contains(explicitAccount)) {
+          return;
+        }
+        PhoneAccountHandle validSelected =
+            (selectedAccount != null && eligibleCallAccountHandles.contains(selectedAccount))
+                ? selectedAccount
+                : null;
+        PhoneAccountHandle fallbackAccount =
+            singleInServiceAccountHandle != null ? singleInServiceAccountHandle : validSelected;
+        PhoneAccountHandle accountToUse =
+            emergency
+                ? null
+                : (explicitAccount != null ? explicitAccount : fallbackAccount);
         CallIntentBuilder builder = new CallIntentBuilder(number, CallInitiationType.Type.DIALPAD)
-            .setPhoneAccountHandle(selectedAccount);
+            .setPhoneAccountHandle(accountToUse);
         PreCall.start(getContext(), builder);
         hideAndClearDialpad();
       }
@@ -1233,7 +1465,11 @@ public class DialpadFragment extends Fragment
     if (digits != null) {
       digits.getText().clear();
     }
+    boolean hadSelected = selectedAccount != null;
     selectedAccount = null;
+    if (hadSelected && dialpadStarted) {
+      refreshDualSimCallButtons();
+    }
   }
 
   private void handleDialButtonClickWithEmptyDigits() {
@@ -1369,7 +1605,7 @@ public class DialpadFragment extends Fragment
         overflowPopupMenu.dismiss();
       }
 
-      floatingActionButtonController.scaleOut();
+      setDialButtonVisibility(false);
       dialpadChooser.setVisibility(View.VISIBLE);
 
       // Instantiate the DialpadChooserAdapter and hook it up to the
@@ -1380,24 +1616,21 @@ public class DialpadFragment extends Fragment
       dialpadChooser.setAdapter(dialpadChooserAdapter);
     } else {
       LogUtil.i("DialpadFragment.showDialpadChooser", "Displaying normal Dialer UI.");
+      dialpadChooser.setVisibility(View.GONE);
       if (dialpadView != null) {
         LogUtil.i("DialpadFragment.showDialpadChooser", "mDialpadView not null");
         dialpadView.setVisibility(View.VISIBLE);
-        if (isDialpadSlideUp()) {
-          floatingActionButtonController.scaleIn();
-        }
+        updateDialButtonVisibility();
       } else {
         LogUtil.i("DialpadFragment.showDialpadChooser", "mDialpadView null");
         digits.setVisibility(View.VISIBLE);
       }
-
-      dialpadChooser.setVisibility(View.GONE);
     }
   }
 
   /** @return true if we're currently showing the "dialpad chooser" UI. */
   private boolean isDialpadChooserVisible() {
-    return dialpadChooser.getVisibility() == View.VISIBLE;
+    return dialpadChooser != null && dialpadChooser.getVisibility() == View.VISIBLE;
   }
 
   /** Handle clicks from the dialpad chooser. */
@@ -1460,7 +1693,25 @@ public class DialpadFragment extends Fragment
   public boolean onMenuItemClick(MenuItem item) {
     if (item.getGroupId() == Menu.FIRST) {
       Intent intent = item.getIntent();
-      selectedAccount = intent.getParcelableExtra(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE);
+      PhoneAccountHandle chosen =
+          intent != null
+              ? intent.getParcelableExtra(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE)
+              : null;
+      if (chosen != null && eligibleCallAccountHandles.contains(chosen)) {
+        Context menuCtx = getContext();
+        PhoneAccount chosenAccount =
+            menuCtx != null ? TelecomUtil.getPhoneAccount(menuCtx, chosen) : null;
+        if (chosenAccount != null
+            && chosenAccount.hasCapabilities(PhoneAccount.CAPABILITY_SIM_SUBSCRIPTION)) {
+          // Return to direct SIM buttons instead of holding a contradictory SIM selection.
+          selectedAccount = null;
+        } else {
+          selectedAccount = chosen;
+        }
+        if (dialpadStarted) {
+          refreshDualSimCallButtons();
+        }
+      }
       return true;
     }
     int resId = item.getItemId();
@@ -1622,6 +1873,8 @@ public class DialpadFragment extends Fragment
       }
       FragmentUtils.getParentUnsafe(this, DialpadListener.class).onDialpadShown();
       digits.requestFocus();
+    } else if (hidden) {
+      updateDialButtonVisibility();
     }
   }
 
@@ -1684,7 +1937,7 @@ public class DialpadFragment extends Fragment
     slideDown.setAnimationListener(listener);
     slideDown.setDuration(animate ? dialpadSlideInDuration : 0);
     getView().startAnimation(slideDown);
-    floatingActionButtonController.scaleOut();
+    setDialButtonVisibility(false);
   }
 
   /** Animate the dialpad up onto the screen. */
@@ -1707,7 +1960,7 @@ public class DialpadFragment extends Fragment
 
           @Override
           public void onAnimationEnd(Animation animation) {
-            floatingActionButtonController.scaleIn();
+            updateDialButtonVisibility();
           }
 
           @Override
@@ -2150,5 +2403,702 @@ public class DialpadFragment extends Fragment
 
       return rawNumberBuilder.toString();
     }
+  }
+
+  private static final class DualSimAccountEntry {
+    final PhoneAccountHandle handle;
+    final int subId;
+    final int slotIndex;
+    final String baseLabel;
+    final String numberSuffix;
+
+    DualSimAccountEntry(
+        PhoneAccountHandle handle,
+        int subId,
+        int slotIndex,
+        String baseLabel,
+        String numberSuffix) {
+      this.handle = handle;
+      this.subId = subId;
+      this.slotIndex = slotIndex;
+      this.baseLabel = baseLabel;
+      this.numberSuffix = numberSuffix;
+    }
+  }
+
+  private boolean isEmergencyNumber(@Nullable String number) {
+    if (TextUtils.isEmpty(number)) {
+      return false;
+    }
+    Context context = getContext();
+    if (context != null) {
+      TelephonyManager tm = context.getSystemService(TelephonyManager.class);
+      if (tm != null) {
+        try {
+          if (tm.isEmergencyNumber(number)) {
+            return true;
+          }
+        } catch (RuntimeException ignored) {
+          // Fall back to PhoneNumberUtils below.
+        }
+      }
+    }
+    return PhoneNumberUtils.isEmergencyNumber(number);
+  }
+
+  private boolean isCurrentDigitsEmergency() {
+    if (digits == null || isDigitsEmpty()) {
+      return false;
+    }
+    return isEmergencyNumber(digits.getText().toString());
+  }
+
+  private List<PhoneAccount> getCallCapableTelAccountsSafe(@NonNull Context context) {
+    try {
+      List<PhoneAccount> accounts =
+          CallUtil.getCallCapablePhoneAccounts(context, PhoneAccount.SCHEME_TEL);
+      return accounts != null ? accounts : Collections.emptyList();
+    } catch (SecurityException | IllegalStateException e) {
+      LogUtil.w("DialpadFragment.getCallCapableTelAccountsSafe", "Account lookup failed", e);
+      return Collections.emptyList();
+    }
+  }
+
+  @Nullable
+  private PhoneAccountHandle getDefaultOutgoingAccountSafe(@NonNull Context context) {
+    try {
+      return TelecomUtil.getDefaultOutgoingPhoneAccount(context, PhoneAccount.SCHEME_TEL);
+    } catch (SecurityException | IllegalStateException e) {
+      return null;
+    }
+  }
+
+  private void registerSubscriptionsChangedListener() {
+    Context context = getContext();
+    if (context == null || subscriptionsChangedListener != null) {
+      return;
+    }
+    if (!PermissionsUtil.hasPermission(context, android.Manifest.permission.READ_PHONE_STATE)) {
+      return;
+    }
+    subscriptionManager = context.getSystemService(SubscriptionManager.class);
+    if (subscriptionManager == null) {
+      return;
+    }
+    subscriptionsChangedListener =
+        new SubscriptionManager.OnSubscriptionsChangedListener() {
+          @Override
+          public void onSubscriptionsChanged() {
+            if (!dialpadStarted || !isAdded()) {
+              return;
+            }
+            View root = getView();
+            if (root != null) {
+              root.post(
+                  () -> {
+                    if (!dialpadStarted || !isAdded() || getView() == null) {
+                      return;
+                    }
+                    accountReconcileAttempt = 0;
+                    failedCallbackSubIds.clear();
+                    refreshDualSimCallButtons();
+                  });
+            }
+          }
+        };
+    try {
+      subscriptionManager.addOnSubscriptionsChangedListener(subscriptionsChangedListener);
+    } catch (SecurityException | IllegalStateException e) {
+      LogUtil.w("DialpadFragment.registerSubscriptionsChangedListener", "Registration failed", e);
+      subscriptionsChangedListener = null;
+    }
+  }
+
+  private void unregisterSubscriptionsChangedListener() {
+    if (subscriptionManager != null && subscriptionsChangedListener != null) {
+      try {
+        subscriptionManager.removeOnSubscriptionsChangedListener(subscriptionsChangedListener);
+      } catch (RuntimeException ignored) {
+        // Ignore teardown race.
+      }
+    }
+    subscriptionsChangedListener = null;
+  }
+
+  private void registerPhoneAccountReceiver() {
+    Context context = getContext();
+    if (context == null || phoneAccountReceiver != null) {
+      return;
+    }
+    IntentFilter filter = new IntentFilter();
+    filter.addAction(TelecomManager.ACTION_PHONE_ACCOUNT_REGISTERED);
+    filter.addAction(TelecomManager.ACTION_PHONE_ACCOUNT_UNREGISTERED);
+    phoneAccountReceiver =
+        new BroadcastReceiver() {
+          @Override
+          public void onReceive(Context ctx, Intent intent) {
+            if (!dialpadStarted || !isAdded() || getView() == null) {
+              return;
+            }
+            refreshDualSimCallButtons();
+          }
+        };
+    try {
+      context.registerReceiver(phoneAccountReceiver, filter);
+    } catch (RuntimeException e) {
+      LogUtil.w("DialpadFragment.registerPhoneAccountReceiver", "Failed to register receiver", e);
+      phoneAccountReceiver = null;
+    }
+  }
+
+  private void unregisterPhoneAccountReceiver() {
+    Context context = getContext();
+    if (context != null && phoneAccountReceiver != null) {
+      try {
+        context.unregisterReceiver(phoneAccountReceiver);
+      } catch (RuntimeException ignored) {
+        // Ignore teardown race.
+      }
+    }
+    phoneAccountReceiver = null;
+  }
+
+  private void resetDialTouchSnapshots() {
+    sim1TouchGeneration = -1;
+    sim1TouchHandle = null;
+    sim2TouchGeneration = -1;
+    sim2TouchHandle = null;
+    fabTouchGeneration = -1;
+    fabTouchHandle = null;
+  }
+
+  private void scheduleAccountReconcileIfNeeded() {
+    if (!dialpadStarted
+        || pendingAccountReconcileRunnable != null
+        || accountReconcileAttempt >= ACCOUNT_RECONCILE_DELAYS_MS.length) {
+      return;
+    }
+    View root = getView();
+    if (root == null) {
+      return;
+    }
+    long delayMs = ACCOUNT_RECONCILE_DELAYS_MS[accountReconcileAttempt++];
+    pendingAccountReconcileRunnable =
+        () -> {
+          pendingAccountReconcileRunnable = null;
+          if (dialpadStarted && isAdded() && getView() != null) {
+            refreshDualSimCallButtons();
+          }
+        };
+    root.postDelayed(pendingAccountReconcileRunnable, delayMs);
+  }
+
+  private void cancelPendingAccountReconcile() {
+    View root = getView();
+    if (root != null && pendingAccountReconcileRunnable != null) {
+      root.removeCallbacks(pendingAccountReconcileRunnable);
+    }
+    pendingAccountReconcileRunnable = null;
+  }
+
+  private void unregisterServiceStateCallbacks() {
+    Context context = getContext();
+    TelephonyManager baseTm =
+        context != null ? context.getSystemService(TelephonyManager.class) : null;
+    if (baseTm != null) {
+      for (Map.Entry<Integer, TelephonyCallback> entry : serviceStateCallbacks.entrySet()) {
+        try {
+          baseTm
+              .createForSubscriptionId(entry.getKey())
+              .unregisterTelephonyCallback(entry.getValue());
+        } catch (RuntimeException ignored) {
+          // Ignore teardown race.
+        }
+      }
+    }
+    serviceStateCallbacks.clear();
+    subInServiceMap.clear();
+  }
+
+  private void syncServiceStateCallbacks(
+      Context context, TelephonyManager baseTm, Set<Integer> currentSubs) {
+    if (!dialpadStarted
+        || baseTm == null
+        || !PermissionsUtil.hasPermission(context, android.Manifest.permission.READ_PHONE_STATE)) {
+      return;
+    }
+
+    Iterator<Map.Entry<Integer, TelephonyCallback>> it =
+        serviceStateCallbacks.entrySet().iterator();
+    while (it.hasNext()) {
+      Map.Entry<Integer, TelephonyCallback> kv = it.next();
+      if (!currentSubs.contains(kv.getKey())) {
+        try {
+          baseTm.createForSubscriptionId(kv.getKey()).unregisterTelephonyCallback(kv.getValue());
+        } catch (RuntimeException ignored) {
+          // Ignore teardown race.
+        }
+        subInServiceMap.remove(kv.getKey());
+        failedCallbackSubIds.remove(kv.getKey());
+        it.remove();
+      }
+    }
+    failedCallbackSubIds.retainAll(currentSubs);
+
+    for (final int subId : currentSubs) {
+      if (serviceStateCallbacks.containsKey(subId) || failedCallbackSubIds.contains(subId)) {
+        continue;
+      }
+      final TelephonyManager subTm = baseTm.createForSubscriptionId(subId);
+      try {
+        ServiceState initialState = subTm.getServiceState();
+        if (initialState != null) {
+          subInServiceMap.put(subId, initialState.getState() == ServiceState.STATE_IN_SERVICE);
+        }
+      } catch (RuntimeException ignored) {
+        // Location permission may not be granted; TelephonyCallback below receives sanitized state.
+      }
+      final class SubServiceStateCallback extends TelephonyCallback
+          implements TelephonyCallback.ServiceStateListener {
+        @Override
+        public void onServiceStateChanged(@NonNull ServiceState serviceState) {
+          if (!dialpadStarted || serviceStateCallbacks.get(subId) != this) {
+            return;
+          }
+          boolean inService = serviceState.getState() == ServiceState.STATE_IN_SERVICE;
+          Boolean prev = subInServiceMap.put(subId, inService);
+          if ((prev == null || prev.booleanValue() != inService)
+              && isAdded()
+              && getView() != null) {
+            refreshDualSimCallButtons();
+          }
+        }
+      }
+      TelephonyCallback callback = new SubServiceStateCallback();
+      // Record callback before registering to guard against synchronous delivery.
+      serviceStateCallbacks.put(subId, callback);
+      try {
+        subTm.registerTelephonyCallback(context.getMainExecutor(), callback);
+      } catch (RuntimeException e) {
+        serviceStateCallbacks.remove(subId, callback);
+        subInServiceMap.remove(subId);
+        failedCallbackSubIds.add(subId);
+        LogUtil.w(
+            "DialpadFragment.syncServiceStateCallbacks",
+            "Failed to register ServiceStateListener for subId=" + subId,
+            e);
+      }
+    }
+  }
+
+  private boolean isSubEligible(int subId) {
+    if (!SubscriptionManager.isValidSubscriptionId(subId)) {
+      return false;
+    }
+    // Three-state semantics: true=live, null=unknown (keep visible until confirmed OOS),
+    // false=confirmed out of service (hide).
+    return !Boolean.FALSE.equals(subInServiceMap.get(subId));
+  }
+
+  private boolean isPhoneAccountEligible(
+      Context context, PhoneAccount account, TelephonyManager tm, SubscriptionManager sm) {
+    if (account == null || account.getAccountHandle() == null) {
+      return false;
+    }
+    if (!account.hasCapabilities(PhoneAccount.CAPABILITY_SIM_SUBSCRIPTION)) {
+      return true;
+    }
+    int subId = resolveSubId(context, account.getAccountHandle(), tm, sm);
+    return isSubEligible(subId);
+  }
+
+  private int resolveSubId(
+      Context context, PhoneAccountHandle handle, TelephonyManager tm, SubscriptionManager sm) {
+    if (tm != null) {
+      try {
+        int subId = tm.getSubscriptionId(handle);
+        if (SubscriptionManager.isValidSubscriptionId(subId)) {
+          return subId;
+        }
+      } catch (RuntimeException ignored) {
+        // Fallback below.
+      }
+    }
+    SubscriptionInfo info = resolveSubscriptionInfo(context, handle, tm, sm);
+    return info != null ? info.getSubscriptionId() : SubscriptionManager.INVALID_SUBSCRIPTION_ID;
+  }
+
+  private void updateDialButtonVisibility() {
+    boolean chooserVisible = isDialpadChooserVisible();
+    boolean shouldShow =
+        dialpadStarted && isAdded() && !isHidden() && isDialpadSlideUp() && !chooserVisible;
+    setDialButtonVisibility(shouldShow);
+  }
+
+  private void setDialButtonVisibility(boolean visible) {
+    // Use a single deterministic visibility mechanism for both controls to prevent
+    // support-design FloatingActionButton show/hide animator races during rapid transitions.
+    if (dualSimButtonsActive && dualSimDialContainer != null) {
+      if (floatingActionButton != null) {
+        floatingActionButton.clearAnimation();
+        floatingActionButton.animate().cancel();
+        floatingActionButton.setVisibility(View.GONE);
+      }
+      dualSimDialContainer.setAlpha(1f);
+      dualSimDialContainer.setVisibility(visible ? View.VISIBLE : View.GONE);
+    } else {
+      if (dualSimDialContainer != null) {
+        dualSimDialContainer.setVisibility(View.GONE);
+      }
+      if (floatingActionButton != null) {
+        floatingActionButton.clearAnimation();
+        floatingActionButton.animate().cancel();
+        if (visible) {
+          floatingActionButton.setScaleX(1f);
+          floatingActionButton.setScaleY(1f);
+          floatingActionButton.setAlpha(1f);
+          floatingActionButton.setVisibility(View.VISIBLE);
+        } else {
+          floatingActionButton.setVisibility(View.GONE);
+        }
+      }
+    }
+  }
+
+  @Nullable
+  private SubscriptionInfo resolveSubscriptionInfo(
+      Context context, PhoneAccountHandle handle, TelephonyManager tm, SubscriptionManager sm) {
+    if (sm == null) {
+      return null;
+    }
+    if (tm != null) {
+      try {
+        int subId = tm.getSubscriptionId(handle);
+        if (SubscriptionManager.isValidSubscriptionId(subId)) {
+          SubscriptionInfo info = sm.getActiveSubscriptionInfo(subId);
+          if (info != null) {
+            return info;
+          }
+        }
+      } catch (RuntimeException ignored) {
+        // Fallback below.
+      }
+    }
+    try {
+      Optional<SubscriptionInfo> fallback = TelecomUtil.getSubscriptionInfo(context, handle);
+      return fallback.isPresent() ? fallback.get() : null;
+    } catch (RuntimeException ignored) {
+      return null;
+    }
+  }
+
+  private static String extractLastFourDigits(@Nullable String number) {
+    if (TextUtils.isEmpty(number)) {
+      return "";
+    }
+    StringBuilder digitsOnly = new StringBuilder();
+    for (int i = 0; i < number.length(); i++) {
+      char c = number.charAt(i);
+      if (c >= '0' && c <= '9') {
+        digitsOnly.append(c);
+      }
+    }
+    int len = digitsOnly.length();
+    return len >= 4 ? digitsOnly.substring(len - 4) : "";
+  }
+
+  private static boolean isSimHandle(
+      @NonNull PhoneAccountHandle handle, @NonNull List<DualSimAccountEntry> simEntries) {
+    for (DualSimAccountEntry entry : simEntries) {
+      if (handle.equals(entry.handle)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private void refreshDualSimCallButtons() {
+    Context context = getContext();
+    if (!dialpadStarted
+        || !isAdded()
+        || getView() == null
+        || context == null
+        || dualSimDialContainer == null
+        || sim1CallButton == null
+        || sim2CallButton == null) {
+      return;
+    }
+
+    List<PhoneAccount> accounts = getCallCapableTelAccountsSafe(context);
+    List<DualSimAccountEntry> simEntries = new ArrayList<>();
+    Set<Integer> trackedSubs = new HashSet<>();
+    Set<Integer> seenSimSubIds = new HashSet<>();
+    Set<PhoneAccountHandle> nonSimHandles = new HashSet<>();
+    TelephonyManager tm = context.getSystemService(TelephonyManager.class);
+    SubscriptionManager sm = context.getSystemService(SubscriptionManager.class);
+
+    Map<Integer, SubscriptionInfo> activeSubsById = new HashMap<>();
+    boolean activeSubListAvailable = false;
+    if (sm != null
+        && PermissionsUtil.hasPermission(context, android.Manifest.permission.READ_PHONE_STATE)) {
+      try {
+        List<SubscriptionInfo> activeSubs = sm.getActiveSubscriptionInfoList();
+        if (activeSubs != null) {
+          activeSubListAvailable = true;
+          for (SubscriptionInfo active : activeSubs) {
+            if (active != null && SubscriptionManager.isValidSubscriptionId(active.getSubscriptionId())) {
+              int activeId = active.getSubscriptionId();
+              activeSubsById.put(activeId, active);
+              trackedSubs.add(activeId);
+              if (active.getSimSlotIndex() >= 0) {
+                knownSlotBySubId.put(activeId, active.getSimSlotIndex());
+              }
+            }
+          }
+        }
+      } catch (RuntimeException ignored) {
+        // Proceed with Telecom-derived subscriptions only.
+      }
+    }
+
+    for (PhoneAccount account : accounts) {
+      if (account == null || account.getAccountHandle() == null) {
+        continue;
+      }
+      PhoneAccountHandle handle = account.getAccountHandle();
+      if (!account.hasCapabilities(PhoneAccount.CAPABILITY_SIM_SUBSCRIPTION)) {
+        nonSimHandles.add(handle);
+        continue;
+      }
+      int subId = resolveSubId(context, handle, tm, sm);
+      if (!SubscriptionManager.isValidSubscriptionId(subId) || !seenSimSubIds.add(subId)) {
+        continue;
+      }
+      // When SubscriptionManager returned an active list, require membership so stale Telecom
+      // accounts from an absent/removed SIM cannot form a phantom SIM button.
+      if (activeSubListAvailable && !activeSubsById.containsKey(subId)) {
+        continue;
+      }
+      trackedSubs.add(subId);
+      SubscriptionInfo info = activeSubsById.get(subId);
+      if (info == null && sm != null) {
+        try {
+          info = sm.getActiveSubscriptionInfo(subId);
+        } catch (RuntimeException ignored) {
+          // Ignore transient telephony error.
+        }
+      }
+      int slotIndex = (info != null && info.getSimSlotIndex() >= 0)
+          ? info.getSimSlotIndex()
+          : SubscriptionManager.getSlotIndex(subId);
+      if (slotIndex >= 0) {
+        knownSlotBySubId.put(subId, slotIndex);
+      } else if (knownSlotBySubId.containsKey(subId)) {
+        slotIndex = knownSlotBySubId.get(subId);
+      }
+      CharSequence labelCs = (info != null && !TextUtils.isEmpty(info.getDisplayName()))
+          ? info.getDisplayName()
+          : account.getLabel();
+      String baseLabel;
+      if (!TextUtils.isEmpty(labelCs)) {
+        baseLabel = labelCs.toString().trim();
+      } else if (slotIndex >= 0) {
+        baseLabel = getString(R.string.dialpad_sim_slot_fallback, slotIndex + 1);
+      } else {
+        baseLabel = getString(R.string.description_dial_button);
+      }
+      String suffix = (info != null) ? extractLastFourDigits(info.getNumber()) : "";
+      simEntries.add(new DualSimAccountEntry(handle, subId, slotIndex, baseLabel, suffix));
+    }
+
+    Collections.sort(
+        simEntries,
+        (a, b) -> {
+          int slotA = a.slotIndex >= 0 ? a.slotIndex : Integer.MAX_VALUE;
+          int slotB = b.slotIndex >= 0 ? b.slotIndex : Integer.MAX_VALUE;
+          int cmp = Integer.compare(slotA, slotB);
+          return cmp != 0 ? cmp : Integer.compare(a.subId, b.subId);
+        });
+
+    if (activeSubsById.size() > simEntries.size()) {
+      scheduleAccountReconcileIfNeeded();
+    } else {
+      accountReconcileAttempt = 0;
+      cancelPendingAccountReconcile();
+    }
+
+    syncServiceStateCallbacks(context, tm, trackedSubs);
+
+    List<DualSimAccountEntry> eligibleEntries = new ArrayList<>();
+    Set<PhoneAccountHandle> newEligibleHandles = new HashSet<>(nonSimHandles);
+    for (DualSimAccountEntry entry : simEntries) {
+      if (isSubEligible(entry.subId)) {
+        eligibleEntries.add(entry);
+        newEligibleHandles.add(entry.handle);
+      }
+    }
+
+    // Decide confirmed sole-live routing across ALL active tracked subscriptions (not only
+    // currently registered Telecom accounts) so partial Telecom rebuild cannot force SIM 1.
+    DualSimAccountEntry confirmedSoleLiveEntry = null;
+    if (activeSubListAvailable && failedCallbackSubIds.isEmpty() && !trackedSubs.isEmpty()) {
+      int liveTrackedSubId = SubscriptionManager.INVALID_SUBSCRIPTION_ID;
+      boolean allTrackedKnown = true;
+      int liveTrackedCount = 0;
+      for (int subId : trackedSubs) {
+        Boolean st = subInServiceMap.get(subId);
+        if (st == null) {
+          allTrackedKnown = false;
+          break;
+        }
+        if (Boolean.TRUE.equals(st)) {
+          liveTrackedCount++;
+          liveTrackedSubId = subId;
+        }
+      }
+      if (allTrackedKnown && liveTrackedCount == 1) {
+        for (DualSimAccountEntry entry : eligibleEntries) {
+          if (entry.subId == liveTrackedSubId) {
+            confirmedSoleLiveEntry = entry;
+            break;
+          }
+        }
+      }
+    }
+
+    if (!newEligibleHandles.equals(eligibleCallAccountHandles)) {
+      eligibleCallAccountHandles.clear();
+      eligibleCallAccountHandles.addAll(newEligibleHandles);
+      if (selectedAccount != null && !eligibleCallAccountHandles.contains(selectedAccount)) {
+        selectedAccount = null;
+      }
+      if (overflowPopupMenu != null) {
+        overflowPopupMenu.dismiss();
+      }
+    }
+
+    boolean emergencyDigits = isCurrentDigitsEmergency();
+    wasEmergencyDigits = emergencyDigits;
+    if (emergencyDigits && overflowPopupMenu != null) {
+      overflowPopupMenu.dismiss();
+    }
+    boolean hasExplicitNonSimSelected =
+        selectedAccount != null && !isSimHandle(selectedAccount, simEntries);
+
+    PhoneAccountHandle prevSim1 = sim1AccountHandle;
+    PhoneAccountHandle prevSim2 = sim2AccountHandle;
+    PhoneAccountHandle prevSingle = singleInServiceAccountHandle;
+    boolean prevDualActive = dualSimButtonsActive;
+
+    if (!emergencyDigits && !hasExplicitNonSimSelected && eligibleEntries.size() >= 2) {
+      DualSimAccountEntry first = eligibleEntries.get(0);
+      DualSimAccountEntry second = eligibleEntries.get(1);
+      sim1AccountHandle = first.handle;
+      sim2AccountHandle = second.handle;
+      singleInServiceAccountHandle = null;
+      dualSimButtonsActive = true;
+      sim1CallButton.setEnabled(true);
+      sim2CallButton.setEnabled(true);
+
+      boolean sameName = TextUtils.equals(first.baseLabel, second.baseLabel);
+      String label1 = (sameName && !TextUtils.isEmpty(first.numberSuffix))
+          ? first.numberSuffix + " · " + first.baseLabel
+          : first.baseLabel;
+      String label2 = (sameName && !TextUtils.isEmpty(second.numberSuffix))
+          ? second.numberSuffix + " · " + second.baseLabel
+          : second.baseLabel;
+
+      if (first.slotIndex >= 0) {
+        sim1SlotBadge.setText(String.valueOf(first.slotIndex + 1));
+        sim1SlotBadge.setVisibility(View.VISIBLE);
+        sim1CallButton.setContentDescription(
+            getString(R.string.description_dial_sim_button, first.slotIndex + 1, label1));
+      } else {
+        sim1SlotBadge.setVisibility(View.GONE);
+        sim1CallButton.setContentDescription(label1);
+      }
+      if (second.slotIndex >= 0) {
+        sim2SlotBadge.setText(String.valueOf(second.slotIndex + 1));
+        sim2SlotBadge.setVisibility(View.VISIBLE);
+        sim2CallButton.setContentDescription(
+            getString(R.string.description_dial_sim_button, second.slotIndex + 1, label2));
+      } else {
+        sim2SlotBadge.setVisibility(View.GONE);
+        sim2CallButton.setContentDescription(label2);
+      }
+      sim1LabelView.setText(label1);
+      sim2LabelView.setText(label2);
+
+      PhoneAccountHandle defaultHandle = getDefaultOutgoingAccountSafe(context);
+      boolean firstIsDefault = defaultHandle == null || defaultHandle.equals(first.handle);
+      boolean secondIsDefault = defaultHandle == null || defaultHandle.equals(second.handle);
+      sim1CallButton.setBackgroundResource(
+          firstIsDefault ? R.drawable.dialpad_sim_pill_primary : R.drawable.dialpad_sim_pill_secondary);
+      sim2CallButton.setBackgroundResource(
+          secondIsDefault ? R.drawable.dialpad_sim_pill_primary : R.drawable.dialpad_sim_pill_secondary);
+    } else if (!emergencyDigits
+        && !hasExplicitNonSimSelected
+        && confirmedSoleLiveEntry != null) {
+      // Exactly one active SIM is confirmed in service across all tracked subscriptions while
+      // all other active SIMs are confirmed out of service: route single FAB to that SIM.
+      DualSimAccountEntry live = confirmedSoleLiveEntry;
+      sim1AccountHandle = null;
+      sim2AccountHandle = null;
+      singleInServiceAccountHandle = live.handle;
+      dualSimButtonsActive = false;
+      sim1CallButton.setEnabled(false);
+      sim2CallButton.setEnabled(false);
+      if (floatingActionButton != null) {
+        if (live.slotIndex >= 0) {
+          floatingActionButton.setContentDescription(
+              getString(R.string.description_dial_sim_button, live.slotIndex + 1, live.baseLabel));
+        } else {
+          floatingActionButton.setContentDescription(live.baseLabel);
+        }
+      }
+    } else {
+      sim1AccountHandle = null;
+      sim2AccountHandle = null;
+      singleInServiceAccountHandle = null;
+      dualSimButtonsActive = false;
+      sim1CallButton.setEnabled(false);
+      sim2CallButton.setEnabled(false);
+      if (floatingActionButton != null) {
+        floatingActionButton.setContentDescription(getString(R.string.description_dial_button));
+      }
+    }
+
+    // Cancel pending input events and bump routing generation whenever any button's target
+    // handle changes so a queued click can never dial through a newly swapped account.
+    boolean sim1Changed = !Objects.equals(prevSim1, sim1AccountHandle);
+    boolean sim2Changed = !Objects.equals(prevSim2, sim2AccountHandle);
+    boolean singleChanged = !Objects.equals(prevSingle, singleInServiceAccountHandle)
+        || prevDualActive != dualSimButtonsActive;
+    if (sim1Changed || sim2Changed || singleChanged) {
+      dialAccountGeneration++;
+      if (sim1Changed) {
+        sim1CallButton.cancelPendingInputEvents();
+        if (sim1TouchGeneration != TOUCH_GEN_NONE) {
+          sim1TouchGeneration = TOUCH_GEN_INVALIDATED;
+          sim1TouchHandle = null;
+        }
+      }
+      if (sim2Changed) {
+        sim2CallButton.cancelPendingInputEvents();
+        if (sim2TouchGeneration != TOUCH_GEN_NONE) {
+          sim2TouchGeneration = TOUCH_GEN_INVALIDATED;
+          sim2TouchHandle = null;
+        }
+      }
+      if (singleChanged && floatingActionButton != null) {
+        floatingActionButton.cancelPendingInputEvents();
+        if (fabTouchGeneration != TOUCH_GEN_NONE) {
+          fabTouchGeneration = TOUCH_GEN_INVALIDATED;
+          fabTouchHandle = null;
+        }
+      }
+    }
+
+    updateDialButtonVisibility();
   }
 }

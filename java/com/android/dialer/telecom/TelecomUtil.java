@@ -159,7 +159,7 @@ public abstract class TelecomUtil {
         TelecomUtil.getCallCapablePhoneAccounts(context);
     for (PhoneAccountHandle accountHandle : accountHandles) {
       PhoneAccount account = TelecomUtil.getPhoneAccount(context, accountHandle);
-      if (account.hasCapabilities(PhoneAccount.CAPABILITY_SIM_SUBSCRIPTION)) {
+      if (account != null && account.hasCapabilities(PhoneAccount.CAPABILITY_SIM_SUBSCRIPTION)) {
         subscriptionAccountHandles.add(accountHandle);
       }
     }
@@ -205,12 +205,24 @@ public abstract class TelecomUtil {
       return Optional.absent();
     }
     SubscriptionManager subscriptionManager = context.getSystemService(SubscriptionManager.class);
-    List<SubscriptionInfo> subscriptionInfos = subscriptionManager.getActiveSubscriptionInfoList();
+    if (subscriptionManager == null) {
+      return Optional.absent();
+    }
+    List<SubscriptionInfo> subscriptionInfos;
+    try {
+      subscriptionInfos = subscriptionManager.getActiveSubscriptionInfoList();
+    } catch (SecurityException | IllegalStateException e) {
+      return Optional.absent();
+    }
     if (subscriptionInfos == null) {
       return Optional.absent();
     }
     for (SubscriptionInfo info : subscriptionInfos) {
-      if (phoneAccountHandle.getId().startsWith(info.getIccId())) {
+      if (info == null) {
+        continue;
+      }
+      String iccId = info.getIccId();
+      if (!TextUtils.isEmpty(iccId) && phoneAccountHandle.getId().startsWith(iccId)) {
         return Optional.of(info);
       }
     }
